@@ -67,7 +67,7 @@ function formatDateFull(iso){const d=new Date(iso);return`${d.getFullYear()}/${S
 
 // ─── 体組成データ(旧・体重タブ。バックアップ対象として保持) ───
 const STORAGE_KEY_BODY = "body_log_v1";
-const STORAGE_KEY_BODY_PROFILE = "body_profile_v1"; // {height}
+const STORAGE_KEY_BODY_PROFILE = "body_profile_v1"; // {height, weight(ランニングのカロリー計算用)}
 function loadBody(){try{return JSON.parse(localStorage.getItem(STORAGE_KEY_BODY)||"[]")}catch{return[]}}
 function saveBody(d){localStorage.setItem(STORAGE_KEY_BODY,JSON.stringify(d))}
 function loadBodyProfile(){try{return JSON.parse(localStorage.getItem(STORAGE_KEY_BODY_PROFILE)||"{}")}catch{return{}}}
@@ -98,28 +98,49 @@ function bestE1rmFor(data,exercise,excludeId){
 }
 
 // ─── ランニング ───
-// レコード形式: {id,date,exercise,type:"run",distance(km),timeSec,calories(kcal|null),sets:[],weight:0,total:0}
+// レコード形式: {id,date,exercise,type:"run",distance(km),timeSec,calories(kcal|null),caloriesAuto(推定値ならtrue),sets:[],weight:0,total:0}
 function isRunRecord(r){return r.type==="run"}
 const EMPTY_RUN={distance:"",min:"",sec:"",calories:""};
-function buildRun(run){
+// 推定消費カロリー: ACSMの式(傾斜0%)。6km/h以下は歩行の式を使う
+// VO2[ml/kg/分] = 速度[m/分]×0.2(歩行は0.1) + 3.5、酸素1L = 5kcal
+function estimateRunCalories(distance,timeSec,weight){
+  if(!(distance>0&&timeSec>0&&weight>=20))return null;
+  const min=timeSec/60,speed=distance*1000/min;
+  const vo2=speed*(speed>100?0.2:0.1)+3.5;
+  return Math.round(vo2*weight/1000*5*min);
+}
+// カロリー計算用の体重。未設定なら以前の体重記録の最新値を使う
+function loadRunWeight(){
+  const w=loadBodyProfile().weight;
+  if(w>0)return String(w);
+  const last=loadBody().filter(e=>e&&e.weight>0).sort((a,b)=>a.date<b.date?-1:1).pop();
+  return last?String(last.weight):"";
+}
+function useRunWeight(){
+  const [weight,setWeight]=useState(loadRunWeight);
+  return[weight,v=>{setWeight(v);saveBodyProfile({...loadBodyProfile(),weight:parseFloat(v)||null})}];
+}
+function buildRun(run,weight){
   const distance=parseFloat(run.distance),timeSec=(parseInt(run.min)||0)*60+(parseInt(run.sec)||0),cal=parseInt(run.calories);
   if(!(distance>0&&timeSec>0))return null;
-  return{type:"run",distance,timeSec,calories:cal>0?cal:null,sets:[],weight:0,total:0};
+  const est=cal>0?null:estimateRunCalories(distance,timeSec,parseFloat(weight));
+  return{type:"run",distance,timeSec,calories:cal>0?cal:est,caloriesAuto:est!==null,sets:[],weight:0,total:0};
 }
 function runToInput(r){
-  return{distance:String(r.distance),min:String(Math.floor(r.timeSec/60)),sec:String(r.timeSec%60),calories:r.calories?String(r.calories):""};
+  return{distance:String(r.distance),min:String(Math.floor(r.timeSec/60)),sec:String(r.timeSec%60),calories:r.calories&&!r.caloriesAuto?String(r.calories):""};
 }
 function formatDuration(sec){
   const t=Math.round(sec),h=Math.floor(t/3600),m=Math.floor(t%3600/60),ss=String(t%60).padStart(2,"0");
   return h>0?`${h}:${String(m).padStart(2,"0")}:${ss}`:`${m}:${ss}`;
 }
 function formatPace(timeSec,distance){return formatDuration(timeSec/distance)}
+function formatCalories(r){return r.calories?(r.caloriesAuto?"約":"")+r.calories:"—"}
 function formatKm(d){return String(Math.round(d*100)/100)}
 
 // ─── アプリ内テンキー(端末のキーボードを出さず、画面を動かさずに数字を入力する) ───
 const KeypadContext=createContext({activeId:null,setActiveId:()=>{}});
 let numFieldSeq=0;
-function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4}){
+function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4,skipNext}){
   const {activeId,setActiveId}=useContext(KeypadContext);
   const idRef=useRef(null);
   if(idRef.current===null)idRef.current=++numFieldSeq;
@@ -141,8 +162,8 @@ function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4}){
   }
   function goNext(){
     const scope=elRef.current.closest(".num-scope")||document;
-    const all=[...scope.querySelectorAll(".num-field")];
-    const next=all[all.indexOf(elRef.current)+1];
+    const all=[...scope.querySelectorAll(".num-field:not(.num-skip)")];
+    const next=skipNext?null:all[all.indexOf(elRef.current)+1];
     if(next)next.click();else close();
   }
   useEffect(()=>{
@@ -164,7 +185,7 @@ function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4}){
   useEffect(()=>()=>setActiveId(id=>id===idRef.current?null:id),[]);
   const key=(k,text,cls,aria)=>React.createElement("button",{key:k,type:"button",className:"key"+(cls?" "+cls:""),"aria-label":aria,onClick:()=>press(k)},text);
   return React.createElement(React.Fragment,null,
-    React.createElement("button",{ref:elRef,type:"button",className:"field-input step-input num-field"+(active?" num-active":""),
+    React.createElement("button",{ref:elRef,type:"button",className:"field-input step-input num-field"+(active?" num-active":"")+(skipNext?" num-skip":""),
       "aria-label":label+" "+(value||"未入力"),onClick:open},
       value?React.createElement("span",{className:active&&fresh?"num-fresh":""},value)
         :React.createElement("span",{className:"num-placeholder"},placeholder)),
@@ -187,7 +208,8 @@ function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4}){
       document.body));
 }
 
-function RunFields({run,onChange}){
+function RunFields({run,onChange,weight,onWeight}){
+  const auto=buildRun({...run,calories:""},weight);
   const field=(k,props)=>React.createElement(NumField,{value:run[k],onChange:v=>onChange({...run,[k]:v}),...props});
   const unit=t=>React.createElement("span",{className:"run-unit"},t);
   return React.createElement("div",{className:"run-fields"},
@@ -200,7 +222,12 @@ function RunFields({run,onChange}){
       field("sec",{label:"時間(秒)",unit:"秒",placeholder:"00",maxDigits:2}),unit("秒")),
     React.createElement("div",{className:"run-row"},
       React.createElement("span",{className:"run-label"},"カロリー"),
-      field("calories",{label:"消費カロリー",unit:"kcal",placeholder:"300",maxDigits:4}),unit("kcal")));
+      field("calories",{label:"消費カロリー",unit:"kcal",placeholder:auto&&auto.calories?"自動 "+auto.calories:"自動",maxDigits:4}),unit("kcal")),
+    React.createElement("div",{className:"run-row run-weight-row"},
+      React.createElement("span",{className:"run-label"},"体重"),
+      React.createElement(NumField,{label:"体重",unit:"kg",placeholder:"未設定",decimal:true,maxDigits:3,skipNext:true,value:weight,onChange:onWeight}),
+      unit("kg"),
+      React.createElement("span",{className:"run-weight-note"},weight?"カロリーの自動計算に使用":"入れるとカロリーを自動計算")));
 }
 function RunSummary({rec,saved}){
   const item=(label,value,unit,main)=>React.createElement("div",{className:"run-sum-item"+(main?" run-sum-main":"")},
@@ -211,7 +238,7 @@ function RunSummary({rec,saved}){
     rec
       ?React.createElement("div",{className:"run-sum-grid"},
         item("ペース",formatPace(rec.timeSec,rec.distance),"/km",true),
-        item("カロリー",rec.calories||"—","kcal",true),
+        item("カロリー",formatCalories(rec),"kcal",true),
         item("距離",formatKm(rec.distance),"km"),
         item("時間",formatDuration(rec.timeSec),""))
       :React.createElement("p",{className:"run-sum-empty"},"距離と時間を入れるとペースが出ます"));
@@ -328,6 +355,7 @@ function RecordForm({onSave}){
   const [exercise,setExercise]=useState("");
   const [rows,setRows]=useState([{weight:"",reps:""}]);
   const [run,setRun]=useState(EMPTY_RUN);
+  const [weight,setWeight]=useRunWeight();
   const [savedRun,setSavedRun]=useState(null); // 保存直後だけまとめに表示する記録
   const savedRunTimer=useRef(null);
   useEffect(()=>()=>clearTimeout(savedRunTimer.current),[]);
@@ -338,7 +366,7 @@ function RecordForm({onSave}){
   function removeRow(i){if(rows.length===1)return;setRows(prev=>prev.filter((_,idx)=>idx!==i))}
   const grandTotal=rows.reduce((sum,r)=>{const w=parseFloat(r.weight),rp=parseInt(r.reps);return(w>0&&rp>0)?sum+w*rp:sum},0);
   function handleSaveRun(){
-    const built=buildRun(run);
+    const built=buildRun(run,weight);
     if(!built)return;
     saveWorkout([...loadWorkout(),{id:Date.now()+Math.floor(Math.random()*1000),date:new Date().toISOString(),exercise,...built}]);
     onSave();
@@ -363,8 +391,8 @@ function RecordForm({onSave}){
     React.createElement("div",{className:"field-group",style:{marginBottom:16}},
       React.createElement("label",{className:"field-label"},"種目"),
       React.createElement(ExercisePicker,{value:exercise,onChange:setExercise})),
-    isRun&&React.createElement(RunFields,{run,onChange:next=>{setRun(next);setSavedRun(null)}}),
-    isRun&&React.createElement(RunSummary,{rec:savedRun||buildRun(run),saved:!!savedRun}),
+    isRun&&React.createElement(RunFields,{run,weight,onWeight:setWeight,onChange:next=>{setRun(next);setSavedRun(null)}}),
+    isRun&&React.createElement(RunSummary,{rec:savedRun||buildRun(run,weight),saved:!!savedRun}),
     !isRun&&rows.map((row,i)=>React.createElement(SetRowEditor,{
       key:i,row,index:i,
       onChange:next=>updateRow(i,next),
@@ -418,7 +446,12 @@ function BackupCard({onImported}){
           const newEntries=obj.body.filter(e=>e&&e.date&&typeof e.weight==="number"&&!dates.has(e.date));
           if(newEntries.length){saveBody([...curBody,...newEntries].sort((a,b)=>a.date<b.date?-1:1));bodyAdded=newEntries.length}
         }
-        if(obj.bodyProfile&&obj.bodyProfile.height&&!loadBodyProfile().height)saveBodyProfile(obj.bodyProfile);
+        if(obj.bodyProfile){
+          const curProfile=loadBodyProfile();
+          saveBodyProfile({...curProfile,
+            height:curProfile.height||obj.bodyProfile.height,
+            weight:curProfile.weight||obj.bodyProfile.weight});
+        }
         onImported();
         setMsg(`インポート完了(筋トレ${added.length}件・体重${bodyAdded}件追加 / 重複はスキップ)`);
       }catch(err){setMsg("読み込み失敗: "+err.message)}
@@ -444,6 +477,7 @@ function EditRecordForm({record,onSave,onCancel,saveLabel}){
   const [exercise,setExercise]=useState(record?record.exercise:"");
   const isRun=RUN_EXERCISES.includes(exercise);
   const [run,setRun]=useState(record&&isRunRecord(record)?runToInput(record):EMPTY_RUN);
+  const [weight,setWeight]=useRunWeight();
   const initRows=record&&!isRunRecord(record)
     ?(record.sets||[{weight:record.weight,reps:record.reps}]).map(s=>({weight:String(s.weight),reps:String(s.reps)}))
     :[{weight:"",reps:""}];
@@ -455,7 +489,7 @@ function EditRecordForm({record,onSave,onCancel,saveLabel}){
     if(!exercise)return;
     const base=record?{id:record.id,date:record.date}:{};
     if(isRun){
-      const built=buildRun(run);
+      const built=buildRun(run,weight);
       if(built)onSave({...base,exercise,...built});
       return;
     }
@@ -469,8 +503,8 @@ function EditRecordForm({record,onSave,onCancel,saveLabel}){
     React.createElement("div",{className:"field-group",style:{marginBottom:12}},
       React.createElement("label",{className:"field-label"},"種目"),
       React.createElement(ExercisePicker,{value:exercise,onChange:setExercise})),
-    isRun&&React.createElement(RunFields,{run,onChange:setRun}),
-    isRun&&React.createElement(RunSummary,{rec:buildRun(run)}),
+    isRun&&React.createElement(RunFields,{run,weight,onWeight:setWeight,onChange:setRun}),
+    isRun&&React.createElement(RunSummary,{rec:buildRun(run,weight)}),
     !isRun&&rows.map((row,i)=>React.createElement(SetRowEditor,{
       key:i,row,index:i,
       onChange:next=>updateRow(i,next),
@@ -513,7 +547,7 @@ function DayModal({date,records,onDelete,onUpdate,onAdd,onClose}){
               React.createElement("button",{className:"edit-btn",onClick:()=>setEditingId(r.id)},"✎"),
               React.createElement("button",{className:"del-btn",onClick:()=>{if(confirm("この記録を削除しますか？"))onDelete(r.id)}},"✕")),
             run?React.createElement("div",{className:"hc-run"},
-              [["時間",formatDuration(r.timeSec)],["ペース",formatPace(r.timeSec,r.distance)+" /km"],["カロリー",r.calories?r.calories+" kcal":"—"]]
+              [["時間",formatDuration(r.timeSec)],["ペース",formatPace(r.timeSec,r.distance)+" /km"],["カロリー",r.calories?formatCalories(r)+" kcal":"—"]]
                 .map(([l,v])=>React.createElement("div",{key:l},React.createElement("span",{className:"hc-run-label"},l),v)))
             :React.createElement("div",{className:"hc-sets"},
               setsArr.map(s=>React.createElement("div",{key:s.setNum,className:"hc-set-row"},
@@ -764,6 +798,8 @@ function App(){
       .run-row{display:flex;align-items:center;gap:8px}
       .run-label{width:62px;flex-shrink:0;font-size:.82rem;color:#aaa}
       .run-unit{font-size:.8rem;color:#888;flex-shrink:0}
+      .run-weight-row .step-input{flex:0 0 84px;height:44px;font-size:1.05rem}
+      .run-weight-note{font-size:.7rem;color:#888;line-height:1.4}
       .run-summary{background:#13132a;border:1px solid #2e2e48;border-radius:10px;padding:12px 16px;margin-bottom:16px;min-height:154px}
       .run-summary-saved{border-color:#2a7a2a}
       .run-summary-saved .run-sum-title{color:#7fdf7f}
