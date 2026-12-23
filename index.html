@@ -28,15 +28,16 @@
   <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/recharts/3.2.1/Recharts.min.js"></script>
 
   <script>
-const { useState, useEffect, useRef, useMemo } = React;
+const { useState, useEffect, useRef, useMemo, useContext, createContext } = React;
 const { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = Recharts;
 
 // ─── Workout data ───
+const RUN_EXERCISES = ["ランニング","トレッドミル"];
 const EXERCISE_CATEGORIES = [
   {id:"push",label:"プッシュ",exercises:["ベンチプレス","ショルダープレス","インクラインベンチプレス","ライイングエクステンション","ミリタリープレス"]},
   {id:"pull",label:"プル",exercises:["懸垂","ベントオーバーローイング","シーテッドローイング","アームカール"]},
   {id:"legs",label:"脚",exercises:["デッドリフト","バーベルスクワット","レッグエクステンション","レッグカール"]},
-  {id:"other",label:"その他",exercises:["プランク","クランチ","レッグレイズ"]},
+  {id:"run",label:"ランニング",exercises:RUN_EXERCISES},
 ];
 const PRESET_EXERCISES = EXERCISE_CATEGORIES.flatMap(c=>c.exercises);
 // 旧種目名 → 新種目名(保存済みの記録も読み込み時に統一する)
@@ -66,7 +67,7 @@ function formatDateFull(iso){const d=new Date(iso);return`${d.getFullYear()}/${S
 
 // ─── 体組成データ(旧・体重タブ。バックアップ対象として保持) ───
 const STORAGE_KEY_BODY = "body_log_v1";
-const STORAGE_KEY_BODY_PROFILE = "body_profile_v1"; // {height}
+const STORAGE_KEY_BODY_PROFILE = "body_profile_v1"; // {height, weight(ランニングのカロリー計算用)}
 function loadBody(){try{return JSON.parse(localStorage.getItem(STORAGE_KEY_BODY)||"[]")}catch{return[]}}
 function saveBody(d){localStorage.setItem(STORAGE_KEY_BODY,JSON.stringify(d))}
 function loadBodyProfile(){try{return JSON.parse(localStorage.getItem(STORAGE_KEY_BODY_PROFILE)||"{}")}catch{return{}}}
@@ -96,6 +97,153 @@ function bestE1rmFor(data,exercise,excludeId){
   return {value:best,record:bestRec,set:bestSet};
 }
 
+// ─── ランニング ───
+// レコード形式: {id,date,exercise,type:"run",distance(km),timeSec,calories(kcal|null),caloriesAuto(推定値ならtrue),sets:[],weight:0,total:0}
+function isRunRecord(r){return r.type==="run"}
+const EMPTY_RUN={distance:"",min:"",sec:"",calories:""};
+// 推定消費カロリー: ACSMの式(傾斜0%)。6km/h以下は歩行の式を使う
+// VO2[ml/kg/分] = 速度[m/分]×0.2(歩行は0.1) + 3.5、酸素1L = 5kcal
+function estimateRunCalories(distance,timeSec,weight){
+  if(!(distance>0&&timeSec>0&&weight>=20))return null;
+  const min=timeSec/60,speed=distance*1000/min;
+  const vo2=speed*(speed>100?0.2:0.1)+3.5;
+  return Math.round(vo2*weight/1000*5*min);
+}
+// カロリー計算用の体重。未設定なら以前の体重記録の最新値を使う
+function loadRunWeight(){
+  const w=loadBodyProfile().weight;
+  if(w>0)return String(w);
+  const last=loadBody().filter(e=>e&&e.weight>0).sort((a,b)=>a.date<b.date?-1:1).pop();
+  return last?String(last.weight):"";
+}
+function useRunWeight(){
+  const [weight,setWeight]=useState(loadRunWeight);
+  return[weight,v=>{setWeight(v);saveBodyProfile({...loadBodyProfile(),weight:parseFloat(v)||null})}];
+}
+function buildRun(run,weight){
+  const distance=parseFloat(run.distance),timeSec=(parseInt(run.min)||0)*60+(parseInt(run.sec)||0),cal=parseInt(run.calories);
+  if(!(distance>0&&timeSec>0))return null;
+  const est=cal>0?null:estimateRunCalories(distance,timeSec,parseFloat(weight));
+  return{type:"run",distance,timeSec,calories:cal>0?cal:est,caloriesAuto:est!==null,sets:[],weight:0,total:0};
+}
+function runToInput(r){
+  return{distance:String(r.distance),min:String(Math.floor(r.timeSec/60)),sec:String(r.timeSec%60),calories:r.calories&&!r.caloriesAuto?String(r.calories):""};
+}
+function formatDuration(sec){
+  const t=Math.round(sec),h=Math.floor(t/3600),m=Math.floor(t%3600/60),ss=String(t%60).padStart(2,"0");
+  return h>0?`${h}:${String(m).padStart(2,"0")}:${ss}`:`${m}:${ss}`;
+}
+function formatPace(timeSec,distance){return formatDuration(timeSec/distance)}
+function formatCalories(r){return r.calories?(r.caloriesAuto?"約":"")+r.calories:"—"}
+function formatKm(d){return String(Math.round(d*100)/100)}
+
+// ─── アプリ内テンキー(端末のキーボードを出さず、画面を動かさずに数字を入力する) ───
+const KeypadContext=createContext({activeId:null,setActiveId:()=>{}});
+let numFieldSeq=0;
+function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4,skipNext}){
+  const {activeId,setActiveId}=useContext(KeypadContext);
+  const idRef=useRef(null);
+  if(idRef.current===null)idRef.current=++numFieldSeq;
+  const elRef=useRef(null);
+  const [fresh,setFresh]=useState(true); // 開いた直後は最初の数字で上書きする
+  const active=activeId===idRef.current;
+  function open(){setFresh(true);setActiveId(idRef.current)}
+  function close(){setActiveId(null)}
+  function press(k){
+    if(k==="clear"){onChange("");setFresh(false);return}
+    if(k==="back"){onChange(value.slice(0,-1));setFresh(false);return}
+    const cur=fresh?"":value;
+    let next;
+    if(k==="."){if(!decimal||cur.includes("."))return;next=(cur||"0")+"."}
+    else next=cur==="0"?k:cur+k;
+    const [int,frac=""]=next.split(".");
+    if(int.length>maxDigits||frac.length>2)return;
+    onChange(next);setFresh(false);
+  }
+  function goNext(){
+    const scope=elRef.current.closest(".num-scope")||document;
+    const all=[...scope.querySelectorAll(".num-field:not(.num-skip)")];
+    const next=skipNext?null:all[all.indexOf(elRef.current)+1];
+    if(next)next.click();else close();
+  }
+  useEffect(()=>{
+    if(!active)return;
+    const onKey=e=>{
+      if(e.target.tagName==="INPUT"||e.metaKey||e.ctrlKey||e.altKey)return;
+      if(/^[0-9.]$/.test(e.key))press(e.key);
+      else if(e.key==="Backspace")press("back");
+      else if(e.key==="Enter"||e.key==="Tab")goNext();
+      else if(e.key==="Escape")close();
+      else return;
+      e.preventDefault();
+    };
+    const onClick=e=>{if(!e.target.closest(".num-field,.keypad,.step-btn"))close()};
+    document.addEventListener("keydown",onKey);document.addEventListener("click",onClick);
+    return()=>{document.removeEventListener("keydown",onKey);document.removeEventListener("click",onClick)};
+  });
+  // 入力中の欄が消えたらテンキーも閉じる
+  useEffect(()=>()=>setActiveId(id=>id===idRef.current?null:id),[]);
+  const key=(k,text,cls,aria)=>React.createElement("button",{key:k,type:"button",className:"key"+(cls?" "+cls:""),"aria-label":aria,onClick:()=>press(k)},text);
+  return React.createElement(React.Fragment,null,
+    React.createElement("button",{ref:elRef,type:"button",className:"field-input step-input num-field"+(active?" num-active":"")+(skipNext?" num-skip":""),
+      "aria-label":label+" "+(value||"未入力"),onClick:open},
+      value?React.createElement("span",{className:active&&fresh?"num-fresh":""},value)
+        :React.createElement("span",{className:"num-placeholder"},placeholder)),
+    active&&ReactDOM.createPortal(
+      React.createElement("div",{className:"keypad",role:"group","aria-label":label+"の入力"},
+        React.createElement("div",{className:"keypad-inner"},
+          React.createElement("div",{className:"keypad-head"},
+            React.createElement("span",{className:"keypad-label"},label),
+            React.createElement("span",{className:"keypad-value"},
+              value?React.createElement("span",{className:fresh?"num-fresh":""},value):React.createElement("span",{className:"num-placeholder"},"—"),
+              React.createElement("span",{className:"keypad-unit"},unit))),
+          React.createElement("div",{className:"keypad-grid"},
+            key("7","7"),key("8","8"),key("9","9"),key("back","⌫","key-sub","1文字消す"),
+            key("4","4"),key("5","5"),key("6","6"),key("clear","クリア","key-sub key-text"),
+            key("1","1"),key("2","2"),key("3","3"),
+            React.createElement("button",{type:"button",className:"key key-sub key-text",onClick:goNext},"次へ"),
+            decimal&&key(".","."),
+            key("0","0",decimal?"key-w2":"key-w3"),
+            React.createElement("button",{type:"button",className:"key key-done key-text",onClick:close},"完了")))),
+      document.body));
+}
+
+function RunFields({run,onChange,weight,onWeight}){
+  const auto=buildRun({...run,calories:""},weight);
+  const field=(k,props)=>React.createElement(NumField,{value:run[k],onChange:v=>onChange({...run,[k]:v}),...props});
+  const unit=t=>React.createElement("span",{className:"run-unit"},t);
+  return React.createElement("div",{className:"run-fields"},
+    React.createElement("div",{className:"run-row"},
+      React.createElement("span",{className:"run-label"},"距離"),
+      field("distance",{label:"距離",unit:"km",placeholder:"5.0",decimal:true,maxDigits:3}),unit("km")),
+    React.createElement("div",{className:"run-row"},
+      React.createElement("span",{className:"run-label"},"時間"),
+      field("min",{label:"時間(分)",unit:"分",placeholder:"30",maxDigits:3}),unit("分"),
+      field("sec",{label:"時間(秒)",unit:"秒",placeholder:"00",maxDigits:2}),unit("秒")),
+    React.createElement("div",{className:"run-row"},
+      React.createElement("span",{className:"run-label"},"カロリー"),
+      field("calories",{label:"消費カロリー",unit:"kcal",placeholder:auto&&auto.calories?"自動 "+auto.calories:"自動",maxDigits:4}),unit("kcal")),
+    React.createElement("div",{className:"run-row run-weight-row"},
+      React.createElement("span",{className:"run-label"},"体重"),
+      React.createElement(NumField,{label:"体重",unit:"kg",placeholder:"未設定",decimal:true,maxDigits:3,skipNext:true,value:weight,onChange:onWeight}),
+      unit("kg"),
+      React.createElement("span",{className:"run-weight-note"},weight?"カロリーの自動計算に使用":"入れるとカロリーを自動計算")));
+}
+function RunSummary({rec,saved}){
+  const item=(label,value,unit,main)=>React.createElement("div",{className:"run-sum-item"+(main?" run-sum-main":"")},
+    React.createElement("div",{className:"run-sum-label"},label),
+    React.createElement("div",{className:"run-sum-value"},value,React.createElement("span",{className:"run-sum-unit"}," "+unit)));
+  return React.createElement("div",{className:"run-summary"+(saved?" run-summary-saved":"")},
+    React.createElement("div",{className:"run-sum-title"},saved?"✓ 保存した記録":"まとめ"),
+    rec
+      ?React.createElement("div",{className:"run-sum-grid"},
+        item("ペース",formatPace(rec.timeSec,rec.distance),"/km",true),
+        item("カロリー",formatCalories(rec),"kcal",true),
+        item("距離",formatKm(rec.distance),"km"),
+        item("時間",formatDuration(rec.timeSec),""))
+      :React.createElement("p",{className:"run-sum-empty"},"距離と時間を入れるとペースが出ます"));
+}
+
 function ExerciseInput({value,onChange}){
   const usedExercises=[...new Set(loadWorkout().map(r=>r.exercise))];
   const pool=[...new Set([...usedExercises,...PRESET_EXERCISES])];
@@ -120,27 +268,24 @@ function ExerciseInput({value,onChange}){
 
 // ─── 種目選択(カテゴリタブ＋種目ボタン、キーボード入力も可) ───
 function ExercisePicker({value,onChange}){
-  const custom=[...new Set(loadWorkout().map(r=>r.exercise))].filter(e=>!PRESET_EXERCISES.includes(e));
-  const cats=EXERCISE_CATEGORIES.map(c=>c.id==="other"?{...c,exercises:[...c.exercises,...custom]}:c);
+  const cats=EXERCISE_CATEGORIES;
   const [cat,setCat]=useState(()=>{const c=cats.find(c=>c.exercises.includes(value));return c?c.id:"push"});
-  const [open,setOpen]=useState(!value);
-  useEffect(()=>{if(!value)setOpen(true)},[value]);
   const current=cats.find(c=>c.id===cat);
-  const exGrid=list=>React.createElement("div",{className:"ex-grid"},
-    list.map(e=>React.createElement("button",{key:e,
-      className:"ex-btn"+(e===value?" active":""),
-      onClick:()=>{onChange(e);setOpen(false)}},e)));
-  if(!open&&value)return React.createElement("button",{className:"picked-ex",onClick:()=>setOpen(true)},
-    React.createElement("span",{className:"picked-ex-name"},value),
-    React.createElement("span",{className:"picked-ex-change"},"変更"));
   return React.createElement("div",{className:"ex-picker"},
+    React.createElement("div",{className:"ex-selected"},
+      React.createElement("span",{className:"ex-selected-label"},"選択中"),
+      value
+        ?React.createElement("span",{className:"ex-selected-name"},value)
+        :React.createElement("span",{className:"ex-selected-none"},"未選択")),
     React.createElement("div",{className:"cat-tabs"},
       cats.map(c=>React.createElement("button",{key:c.id,
         className:"cat-tab"+(c.id===cat?" active":""),onClick:()=>setCat(c.id)},c.label))),
-    exGrid(current.exercises),
+    React.createElement("div",{className:"ex-grid"},
+      current.exercises.map(e=>React.createElement("button",{key:e,
+        className:"ex-btn"+(e===value?" active":""),
+        onClick:()=>onChange(e)},e))),
     React.createElement("div",{className:"ex-keyboard"},
-      React.createElement(ExerciseInput,{value,onChange})),
-    value&&React.createElement("button",{className:"ex-close",onClick:()=>setOpen(false)},"閉じる"));
+      React.createElement(ExerciseInput,{value,onChange})));
 }
 
 // ─── セット入力行(±ボタン付き・記録と編集で共用) ───
@@ -168,16 +313,16 @@ function SetRowEditor({row,index,onChange,onRemove,canRemove}){
     React.createElement("div",{className:"stepper-row"},
       btn("−10",{weight:stepWeight(row.weight,-10)}),
       btn("−5",{weight:stepWeight(row.weight,-5)}),
-      React.createElement("input",{className:"field-input step-input",type:"number",inputMode:"decimal",min:"0",step:"0.5",placeholder:"60",value:row.weight,
-        onChange:e=>onChange({...row,weight:e.target.value})}),
+      React.createElement(NumField,{label:`SET ${index+1} 重量`,unit:"kg",placeholder:"60",decimal:true,value:row.weight,
+        onChange:v=>onChange({...row,weight:v})}),
       btn("+5",{weight:stepWeight(row.weight,5)},true),
       btn("+10",{weight:stepWeight(row.weight,10)},true)),
     React.createElement("div",{className:"step-label"},"回数"),
     React.createElement("div",{className:"stepper-row"},
       btn("−2",{reps:stepReps(row.reps,-2)}),
       btn("−1",{reps:stepReps(row.reps,-1)}),
-      React.createElement("input",{className:"field-input step-input",type:"number",inputMode:"numeric",min:"1",placeholder:"10",value:row.reps,
-        onChange:e=>onChange({...row,reps:e.target.value})}),
+      React.createElement(NumField,{label:`SET ${index+1} 回数`,unit:"回",placeholder:"10",maxDigits:3,value:row.reps,
+        onChange:v=>onChange({...row,reps:v})}),
       btn("+1",{reps:stepReps(row.reps,1)},true),
       btn("+2",{reps:stepReps(row.reps,2)},true)));
 }
@@ -209,12 +354,29 @@ function saveNewRecord(exercise,rows){
 function RecordForm({onSave}){
   const [exercise,setExercise]=useState("");
   const [rows,setRows]=useState([{weight:"",reps:""}]);
+  const [run,setRun]=useState(EMPTY_RUN);
+  const [weight,setWeight]=useRunWeight();
+  const [savedRun,setSavedRun]=useState(null); // 保存直後だけまとめに表示する記録
+  const savedRunTimer=useRef(null);
+  useEffect(()=>()=>clearTimeout(savedRunTimer.current),[]);
+  const isRun=RUN_EXERCISES.includes(exercise);
   const [savedMsg,setSavedMsg]=useState(null); // null | {pr:boolean, text}
   function updateRow(i,next){setRows(prev=>prev.map((r,idx)=>idx===i?next:r))}
   function addRow(){const last=rows[rows.length-1];setRows(prev=>[...prev,{weight:last.weight,reps:last.reps}])}
   function removeRow(i){if(rows.length===1)return;setRows(prev=>prev.filter((_,idx)=>idx!==i))}
   const grandTotal=rows.reduce((sum,r)=>{const w=parseFloat(r.weight),rp=parseInt(r.reps);return(w>0&&rp>0)?sum+w*rp:sum},0);
+  function handleSaveRun(){
+    const built=buildRun(run,weight);
+    if(!built)return;
+    saveWorkout([...loadWorkout(),{id:Date.now()+Math.floor(Math.random()*1000),date:new Date().toISOString(),exercise,...built}]);
+    onSave();
+    setRun(EMPTY_RUN);setSavedRun(built);setSavedMsg({pr:false,text:"✓ 保存完了！"});
+    setTimeout(()=>setSavedMsg(null),1800);
+    clearTimeout(savedRunTimer.current);
+    savedRunTimer.current=setTimeout(()=>setSavedRun(null),8000);
+  }
   function handleSave(){
+    if(isRun)return handleSaveRun();
     const res=saveNewRecord(exercise,rows);
     if(!res)return;
     onSave();
@@ -222,20 +384,22 @@ function RecordForm({onSave}){
     setExercise("");setRows([{weight:"",reps:""}]);
     setTimeout(()=>setSavedMsg(null),res.isPR?3500:1800);
   }
-  return React.createElement("div",{className:"card"},
+  return React.createElement("div",{className:"card num-scope"},
     React.createElement("div",{className:"card-header"},
       React.createElement("span",{className:"card-icon"},"✚"),
       React.createElement("span",{className:"card-title"},"トレーニング記録")),
     React.createElement("div",{className:"field-group",style:{marginBottom:16}},
       React.createElement("label",{className:"field-label"},"種目"),
       React.createElement(ExercisePicker,{value:exercise,onChange:setExercise})),
-    rows.map((row,i)=>React.createElement(SetRowEditor,{
+    isRun&&React.createElement(RunFields,{run,weight,onWeight:setWeight,onChange:next=>{setRun(next);setSavedRun(null)}}),
+    isRun&&React.createElement(RunSummary,{rec:savedRun||buildRun(run,weight),saved:!!savedRun}),
+    !isRun&&rows.map((row,i)=>React.createElement(SetRowEditor,{
       key:i,row,index:i,
       onChange:next=>updateRow(i,next),
       onRemove:()=>removeRow(i),
       canRemove:rows.length>1})),
-    React.createElement("button",{className:"add-set-btn",onClick:addRow},"＋ セットを追加"),
-    React.createElement("div",{className:"total-bar"},
+    !isRun&&React.createElement("button",{className:"add-set-btn",onClick:addRow},"＋ セットを追加"),
+    !isRun&&React.createElement("div",{className:"total-bar"},
       React.createElement("span",{className:"total-label"},"総重量合計"),
       React.createElement("span",{className:"total-value"},
         grandTotal>0?grandTotal.toFixed(0):"—",
@@ -282,7 +446,12 @@ function BackupCard({onImported}){
           const newEntries=obj.body.filter(e=>e&&e.date&&typeof e.weight==="number"&&!dates.has(e.date));
           if(newEntries.length){saveBody([...curBody,...newEntries].sort((a,b)=>a.date<b.date?-1:1));bodyAdded=newEntries.length}
         }
-        if(obj.bodyProfile&&obj.bodyProfile.height&&!loadBodyProfile().height)saveBodyProfile(obj.bodyProfile);
+        if(obj.bodyProfile){
+          const curProfile=loadBodyProfile();
+          saveBodyProfile({...curProfile,
+            height:curProfile.height||obj.bodyProfile.height,
+            weight:curProfile.weight||obj.bodyProfile.weight});
+        }
         onImported();
         setMsg(`インポート完了(筋トレ${added.length}件・体重${bodyAdded}件追加 / 重複はスキップ)`);
       }catch(err){setMsg("読み込み失敗: "+err.message)}
@@ -306,7 +475,10 @@ function BackupCard({onImported}){
 // ─── 履歴編集フォーム(モーダル内) ───
 function EditRecordForm({record,onSave,onCancel,saveLabel}){
   const [exercise,setExercise]=useState(record?record.exercise:"");
-  const initRows=record
+  const isRun=RUN_EXERCISES.includes(exercise);
+  const [run,setRun]=useState(record&&isRunRecord(record)?runToInput(record):EMPTY_RUN);
+  const [weight,setWeight]=useRunWeight();
+  const initRows=record&&!isRunRecord(record)
     ?(record.sets||[{weight:record.weight,reps:record.reps}]).map(s=>({weight:String(s.weight),reps:String(s.reps)}))
     :[{weight:"",reps:""}];
   const [rows,setRows]=useState(initRows);
@@ -315,22 +487,30 @@ function EditRecordForm({record,onSave,onCancel,saveLabel}){
   function removeRow(i){if(rows.length===1)return;setRows(prev=>prev.filter((_,idx)=>idx!==i))}
   function handleSave(){
     if(!exercise)return;
+    const base=record?{id:record.id,date:record.date}:{};
+    if(isRun){
+      const built=buildRun(run,weight);
+      if(built)onSave({...base,exercise,...built});
+      return;
+    }
     const sets=buildSets(rows);
     if(sets.length===0)return;
-    onSave({...record,exercise,sets,
+    onSave({...base,exercise,sets,
       weight:Math.max(...sets.map(s=>s.weight)),
       total:sets.reduce((s,r)=>s+r.total,0)});
   }
-  return React.createElement("div",{className:"edit-form"},
+  return React.createElement("div",{className:"edit-form num-scope"},
     React.createElement("div",{className:"field-group",style:{marginBottom:12}},
       React.createElement("label",{className:"field-label"},"種目"),
       React.createElement(ExercisePicker,{value:exercise,onChange:setExercise})),
-    rows.map((row,i)=>React.createElement(SetRowEditor,{
+    isRun&&React.createElement(RunFields,{run,weight,onWeight:setWeight,onChange:setRun}),
+    isRun&&React.createElement(RunSummary,{rec:buildRun(run,weight)}),
+    !isRun&&rows.map((row,i)=>React.createElement(SetRowEditor,{
       key:i,row,index:i,
       onChange:next=>updateRow(i,next),
       onRemove:()=>removeRow(i),
       canRemove:rows.length>1})),
-    React.createElement("button",{className:"add-set-btn",onClick:addRow},"＋ セットを追加"),
+    !isRun&&React.createElement("button",{className:"add-set-btn",onClick:addRow},"＋ セットを追加"),
     React.createElement("div",{className:"edit-btn-row"},
       React.createElement("button",{className:"edit-cancel-btn",onClick:onCancel},"キャンセル"),
       React.createElement("button",{className:"edit-save-btn",onClick:handleSave},saveLabel||"変更を保存")));
@@ -340,13 +520,15 @@ function DayModal({date,records,onDelete,onUpdate,onAdd,onClose}){
   const [editingId,setEditingId]=useState(null);
   const [adding,setAdding]=useState(false);
   const totalVol=records.reduce((s,r)=>s+r.total,0);
+  const totalKm=records.filter(isRunRecord).reduce((s,r)=>s+r.distance,0);
   return React.createElement("div",{className:"modal-overlay",onClick:e=>{if(e.target.classList.contains("modal-overlay"))onClose()}},
     React.createElement("div",{className:"modal-sheet"},
       React.createElement("div",{className:"modal-handle"}),
       React.createElement("div",{className:"modal-head"},
         React.createElement("div",null,
           React.createElement("div",{className:"modal-date"},date),
-          React.createElement("div",{className:"modal-vol"},"総ボリューム ",React.createElement("span",{className:"modal-vol-val"},totalVol.toFixed(0)),React.createElement("span",{className:"modal-vol-unit"}," kg"))),
+          React.createElement("div",{className:"modal-vol"},"総ボリューム ",React.createElement("span",{className:"modal-vol-val"},totalVol.toFixed(0)),React.createElement("span",{className:"modal-vol-unit"}," kg"),
+            totalKm>0&&React.createElement(React.Fragment,null," ・ ラン ",React.createElement("span",{className:"modal-vol-val"},formatKm(totalKm)),React.createElement("span",{className:"modal-vol-unit"}," km")))),
         React.createElement("button",{className:"modal-close",onClick:onClose},"✕")),
       React.createElement("div",{className:"modal-body"},
         records.map(r=>{
@@ -356,14 +538,18 @@ function DayModal({date,records,onDelete,onUpdate,onAdd,onClose}){
                 onSave:(updated)=>{onUpdate(updated);setEditingId(null)},
                 onCancel:()=>setEditingId(null)}));
           }
+          const run=isRunRecord(r);
           const setsArr=r.sets||[{setNum:1,weight:r.weight,reps:r.reps,total:r.total}];
           return React.createElement("div",{key:r.id,className:"history-card"},
             React.createElement("div",{className:"hc-top"},
               React.createElement("span",{className:"hc-exercise"},r.exercise),
-              React.createElement("span",{className:"hc-total-val"},r.total.toFixed(0)+" kg"),
+              React.createElement("span",{className:"hc-total-val"},run?formatKm(r.distance)+" km":r.total.toFixed(0)+" kg"),
               React.createElement("button",{className:"edit-btn",onClick:()=>setEditingId(r.id)},"✎"),
               React.createElement("button",{className:"del-btn",onClick:()=>{if(confirm("この記録を削除しますか？"))onDelete(r.id)}},"✕")),
-            React.createElement("div",{className:"hc-sets"},
+            run?React.createElement("div",{className:"hc-run"},
+              [["時間",formatDuration(r.timeSec)],["ペース",formatPace(r.timeSec,r.distance)+" /km"],["カロリー",r.calories?formatCalories(r)+" kcal":"—"]]
+                .map(([l,v])=>React.createElement("div",{key:l},React.createElement("span",{className:"hc-run-label"},l),v)))
+            :React.createElement("div",{className:"hc-sets"},
               setsArr.map(s=>React.createElement("div",{key:s.setNum,className:"hc-set-row"},
                 React.createElement("span",{className:"hc-set-num"},"Set "+s.setNum),
                 React.createElement("span",{className:"hc-set-detail"},s.weight+"kg × "+s.reps+"回"),
@@ -446,6 +632,29 @@ function History({data,onDelete,onUpdate,onAdd}){
 }
 
 // ─── e1RMグラフ ───
+function RunCharts({recs}){
+  // 同じ日のランは合算(ペースは合計時間÷合計距離)
+  const byDay=new Map();
+  recs.forEach(r=>{
+    const key=formatDateFull(r.date),cur=byDay.get(key)||{date:formatDate(r.date),km:0,sec:0};
+    cur.km+=r.distance;cur.sec+=r.timeSec;byDay.set(key,cur);
+  });
+  const chartData=[...byDay.values()].map(v=>({date:v.date,"距離":Math.round(v.km*100)/100,"ペース":Math.round(v.sec/v.km)}));
+  const chart=(title,unit,key,axisProps,fmt)=>React.createElement("div",{className:"card chart-card"},
+    React.createElement("div",{className:"chart-title"},title+" ",React.createElement("span",{className:"chart-unit"},unit)),
+    React.createElement(ResponsiveContainer,{width:"100%",height:200},
+      React.createElement(LineChart,{data:chartData,margin:{top:5,right:16,left:-10,bottom:0}},
+        React.createElement(CartesianGrid,{strokeDasharray:"3 3",stroke:"rgba(255,255,255,0.07)"}),
+        React.createElement(XAxis,{dataKey:"date",tick:{fontSize:11,fill:"#888"}}),
+        React.createElement(YAxis,{tick:{fontSize:11,fill:"#888"},...axisProps}),
+        React.createElement(Tooltip,{contentStyle:{background:"#252540",border:"1px solid #333",borderRadius:8},labelStyle:{color:"#ccc"},itemStyle:{color:"#eeeef8"},formatter:fmt}),
+        React.createElement(Line,{type:"linear",dataKey:key,stroke:"#e8a020",strokeWidth:2.5,dot:{r:4,fill:"#e8a020"},activeDot:{r:6}}))));
+  return React.createElement(React.Fragment,null,
+    chart("距離の推移","(km)","距離",{domain:[0,"auto"]},v=>v+" km"),
+    chart("ペースの推移","(分:秒 /km・上ほど速い)","ペース",{domain:["dataMin - 15","dataMax + 15"],reversed:true,tickFormatter:v=>formatDuration(v)},v=>formatDuration(v)+" /km"),
+    React.createElement("p",{className:"chart-note"},"同じ日に複数回走った場合は、距離を合計し、ペースはその日の平均で表示します。"));
+}
+
 function Charts({data}){
   const exercises=[...new Set(data.map(r=>r.exercise))];
   const [selected,setSelected]=useState(exercises[0]||"");
@@ -457,6 +666,11 @@ function Charts({data}){
 
   const recs=data.filter(r=>r.exercise===selected)
     .sort((a,b)=>new Date(a.date)-new Date(b.date));
+
+  const pills=React.createElement("div",{className:"exercise-pills"},
+    exercises.map(e=>React.createElement("button",{key:e,className:"pill"+(e===selected?" pill-active":""),onClick:()=>setSelected(e)},e)));
+  const runs=recs.filter(isRunRecord);
+  if(runs.length)return React.createElement("div",{className:"charts-wrap"},pills,React.createElement(RunCharts,{recs:runs}));
 
   // 同じ日はその日のベストe1RMに集約
   const byDay=new Map();
@@ -477,8 +691,7 @@ function Charts({data}){
   const tickStyle={fontSize:11,fill:"#888"};
 
   return React.createElement("div",{className:"charts-wrap"},
-    React.createElement("div",{className:"exercise-pills"},
-      exercises.map(e=>React.createElement("button",{key:e,className:"pill"+(e===selected?" pill-active":""),onClick:()=>setSelected(e)},e))),
+    pills,
     best.value>0&&React.createElement("div",{className:"card pr-card"},
       React.createElement("div",{className:"pr-label"},"自己ベスト(推定1RM)"),
       React.createElement("div",{className:"pr-main"},
@@ -502,6 +715,8 @@ function Charts({data}){
 function App(){
   const [tab,setTab]=useState("record");
   const [workoutData,setWorkoutData]=useState(loadWorkout);
+  const [activeId,setActiveId]=useState(null);
+  const keypad=useMemo(()=>({activeId,setActiveId}),[activeId]);
 
   function refreshWorkout(){setWorkoutData(loadWorkout())}
   function refreshAll(){setWorkoutData(loadWorkout())}
@@ -521,7 +736,7 @@ function App(){
     {id:"chart",   label:"グラフ", icon:"📈"},
   ];
 
-  return React.createElement(React.Fragment,null,
+  return React.createElement(KeypadContext.Provider,{value:keypad},
     React.createElement("style",null,`
       .app{max-width:480px;margin:0 auto;padding-bottom:88px}
       .header{padding:28px 20px 16px;display:flex;align-items:baseline;gap:10px}
@@ -538,7 +753,6 @@ function App(){
       .field-input{width:100%;background:#14142a;border:1px solid #32324a;border-radius:8px;padding:10px 12px;color:#eeeef8;font-size:.95rem;font-family:inherit;outline:none;transition:border-color .2s}
       .field-input:focus{border-color:#e8a020}
       .field-input::placeholder{color:#555570}
-      input[type=number]::-webkit-inner-spin-button{opacity:.3}
       .suggest-list{position:absolute;top:calc(100% + 4px);left:0;right:0;background:#252540;border:1px solid #38385a;border-radius:10px;overflow:hidden;z-index:100;list-style:none;box-shadow:0 8px 24px rgba(0,0,0,.5)}
       .suggest-item{padding:10px 14px;font-size:.88rem;cursor:pointer;display:flex;align-items:center;gap:8px;transition:background .15s}
       .suggest-item:hover{background:#2e2e50}
@@ -559,20 +773,59 @@ function App(){
       .step-btn:active{background:#e8a020;color:#0d0d14}
       .step-plus{color:#f0b030}
       .step-input{flex:1.5;min-width:0;height:56px;text-align:center;padding:0 4px;font-size:1.45rem;font-weight:700;border-radius:12px}
-      .step-input::-webkit-inner-spin-button,.step-input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
-      .step-input{-moz-appearance:textfield;appearance:textfield}
+      .num-field{cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+      .num-active{border-color:#e8a020;box-shadow:0 0 0 1px #e8a020}
+      .num-placeholder{color:#555570}
+      .num-fresh{background:#e8a02040;border-radius:4px;padding:0 3px;margin:0 -3px}
+      /* アプリ内テンキー */
+      .keypad{position:fixed;left:0;right:0;bottom:0;z-index:300;background:#181830;border-top:1px solid #3a3a58;box-shadow:0 -8px 24px rgba(0,0,0,.45);padding:10px 12px calc(10px + env(safe-area-inset-bottom));touch-action:manipulation;-webkit-user-select:none;user-select:none}
+      .keypad-inner{max-width:456px;margin:0 auto}
+      .keypad-head{display:flex;align-items:baseline;justify-content:space-between;padding:0 6px 8px;min-height:44px}
+      .keypad-label{font-size:.85rem;color:#aaa}
+      .keypad-value{font-size:1.6rem;font-weight:700;color:#f0c040}
+      .keypad-unit{font-size:.8rem;font-weight:400;color:#888;margin-left:6px}
+      .keypad-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+      .key{height:52px;background:#26264a;border:1px solid #34345a;border-radius:10px;color:#eeeef8;font-size:1.4rem;font-weight:700;font-family:inherit;padding:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+      .key:active{background:#3a3a66}
+      .key-sub{background:#1a1a30;color:#f0b030}
+      .key-text{font-size:.95rem}
+      .key-w2{grid-column:span 2}
+      .key-w3{grid-column:span 3}
+      .key-done{background:#e8a020;border-color:#e8a020;color:#0d0d14}
+      .key-done:active{background:#f0b030}
+      /* running */
+      .run-fields{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+      .run-row{display:flex;align-items:center;gap:8px}
+      .run-label{width:62px;flex-shrink:0;font-size:.82rem;color:#aaa}
+      .run-unit{font-size:.8rem;color:#888;flex-shrink:0}
+      .run-weight-row .step-input{flex:0 0 84px;height:44px;font-size:1.05rem}
+      .run-weight-note{font-size:.7rem;color:#888;line-height:1.4}
+      .run-summary{background:#13132a;border:1px solid #2e2e48;border-radius:10px;padding:12px 16px;margin-bottom:16px;min-height:154px}
+      .run-summary-saved{border-color:#2a7a2a}
+      .run-summary-saved .run-sum-title{color:#7fdf7f}
+      .run-sum-title{font-size:.78rem;color:#888;margin-bottom:8px}
+      .run-sum-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px}
+      .run-sum-label{font-size:.68rem;color:#888}
+      .run-sum-value{font-size:1.05rem;font-weight:700;color:#ddd;line-height:1.3}
+      .run-sum-main .run-sum-value{font-size:1.5rem;color:#f0c040}
+      .run-sum-unit{font-size:.72rem;font-weight:400;color:#888}
+      .run-sum-empty{font-size:.8rem;color:#777;padding:30px 0;text-align:center}
+      .hc-run{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:.82rem;color:#aaa}
+      .hc-run-label{font-size:.68rem;color:#777;margin-right:6px}
       /* exercise picker */
-      .cat-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
+      .cat-tabs{display:grid;grid-template-columns:repeat(3,1fr) 1.3fr;gap:6px;margin-bottom:10px}
       .cat-tab{height:48px;background:#1a1a30;border:1px solid #32324a;border-radius:10px;color:#999;font-size:.85rem;font-weight:700;font-family:inherit;cursor:pointer;padding:0 2px;touch-action:manipulation}
       .cat-tab.active{background:#e8a020;border-color:#e8a020;color:#0d0d14}
-      .ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-      .ex-btn{min-height:52px;background:#1b1b30;border:1px solid #2e2e48;border-radius:10px;color:#ddd;font-size:.88rem;font-family:inherit;text-align:left;padding:8px 12px;cursor:pointer;line-height:1.3;touch-action:manipulation}
-      .ex-btn:active,.ex-btn.active{border-color:#e8a020;color:#e8a020;background:#2a2210}
+      .ex-grid{display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:56px;align-content:start;gap:6px;min-height:180px}
+      .ex-btn{height:56px;background:#1b1b30;border:1px solid #2e2e48;border-radius:10px;color:#ddd;font-size:.88rem;font-family:inherit;text-align:left;padding:4px 12px;cursor:pointer;line-height:1.25;overflow:hidden;touch-action:manipulation}
+      .ex-btn:active{border-color:#e8a020;color:#e8a020;background:#2a2210}
+      .ex-btn.active{border-color:#e8a020;color:#0d0d14;background:#e8a020;font-weight:700}
       .ex-keyboard{margin-top:10px}
-      .ex-close{width:100%;margin-top:8px;height:40px;background:none;border:1px solid #32324a;border-radius:8px;color:#999;font-family:inherit;font-size:.8rem;cursor:pointer}
-      .picked-ex{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:56px;background:#2a2210;border:1px solid #e8a020;border-radius:12px;padding:0 16px;cursor:pointer;font-family:inherit}
-      .picked-ex-name{font-size:1.05rem;font-weight:700;color:#f0c040;text-align:left}
-      .picked-ex-change{font-size:.75rem;color:#e8a020;border:1px solid #e8a02066;border-radius:6px;padding:4px 10px;flex-shrink:0}
+      .ex-keyboard .field-input{font-size:16px}
+      .ex-selected{display:flex;align-items:center;gap:10px;min-height:40px;margin-bottom:8px;padding:0 4px}
+      .ex-selected-label{font-size:.68rem;color:#888;letter-spacing:.5px;border:1px solid #32324a;border-radius:6px;padding:2px 8px;flex-shrink:0}
+      .ex-selected-name{font-size:1.05rem;font-weight:700;color:#f0c040;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .ex-selected-none{font-size:.9rem;color:#555570}
       .add-set-btn{width:100%;background:transparent;border:1px dashed #252535;border-radius:8px;color:#555;padding:9px;font-size:.82rem;font-family:inherit;cursor:pointer;margin:4px 0 14px;transition:all .2s;letter-spacing:.5px}
       .add-set-btn:hover{border-color:#60d080;color:#60d080}
       .total-bar{display:flex;justify-content:space-between;align-items:center;background:#13132a;border:1px solid #2e2e48;border-radius:10px;padding:12px 16px;margin-bottom:16px}
