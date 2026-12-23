@@ -198,13 +198,12 @@ function NumField({value,onChange,label,unit,placeholder,decimal,maxDigits=4,ski
               value?React.createElement("span",{className:fresh?"num-fresh":""},value):React.createElement("span",{className:"num-placeholder"},"—"),
               React.createElement("span",{className:"keypad-unit"},unit))),
           React.createElement("div",{className:"keypad-grid"},
-            key("7","7"),key("8","8"),key("9","9"),key("back","⌫","key-sub","1文字消す"),
-            key("4","4"),key("5","5"),key("6","6"),key("clear","クリア","key-sub key-text"),
-            key("1","1"),key("2","2"),key("3","3"),
+            key("1","1"),key("2","2"),key("3","3"),key("back","⌫","key-sub","1文字消す"),
+            key("4","4"),key("5","5"),key("6","6"),
             React.createElement("button",{type:"button",className:"key key-sub key-text",onClick:goNext},"次へ"),
-            decimal&&key(".","."),
-            key("0","0",decimal?"key-w2":"key-w3"),
-            React.createElement("button",{type:"button",className:"key key-done key-text",onClick:close},"完了")))),
+            key("7","7"),key("8","8"),key("9","9"),
+            React.createElement("button",{type:"button",className:"key key-done key-text",onClick:close},"完了"),
+            key("clear","クリア","key-sub key-text"),key("0","0"),key(".",".",decimal?"":"key-off")))),
       document.body));
 }
 
@@ -789,9 +788,8 @@ function App(){
       .key:active{background:#3a3a66}
       .key-sub{background:#1a1a30;color:#f0b030}
       .key-text{font-size:.95rem}
-      .key-w2{grid-column:span 2}
-      .key-w3{grid-column:span 3}
-      .key-done{background:#e8a020;border-color:#e8a020;color:#0d0d14}
+      .key-off{opacity:.35}
+      .key-done{grid-row:span 2;height:auto;background:#e8a020;border-color:#e8a020;color:#0d0d14}
       .key-done:active{background:#f0b030}
       /* running */
       .run-fields{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
