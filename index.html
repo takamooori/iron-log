@@ -123,24 +123,22 @@ function ExercisePicker({value,onChange}){
   const custom=[...new Set(loadWorkout().map(r=>r.exercise))].filter(e=>!PRESET_EXERCISES.includes(e));
   const cats=EXERCISE_CATEGORIES.map(c=>c.id==="other"?{...c,exercises:[...c.exercises,...custom]}:c);
   const [cat,setCat]=useState(()=>{const c=cats.find(c=>c.exercises.includes(value));return c?c.id:"push"});
-  const [open,setOpen]=useState(!value);
-  useEffect(()=>{if(!value)setOpen(true)},[value]);
   const current=cats.find(c=>c.id===cat);
-  const exGrid=list=>React.createElement("div",{className:"ex-grid"},
-    list.map(e=>React.createElement("button",{key:e,
-      className:"ex-btn"+(e===value?" active":""),
-      onClick:()=>{onChange(e);setOpen(false)}},e)));
-  if(!open&&value)return React.createElement("button",{className:"picked-ex",onClick:()=>setOpen(true)},
-    React.createElement("span",{className:"picked-ex-name"},value),
-    React.createElement("span",{className:"picked-ex-change"},"変更"));
   return React.createElement("div",{className:"ex-picker"},
+    React.createElement("div",{className:"ex-selected"},
+      React.createElement("span",{className:"ex-selected-label"},"選択中"),
+      value
+        ?React.createElement("span",{className:"ex-selected-name"},value)
+        :React.createElement("span",{className:"ex-selected-none"},"未選択")),
     React.createElement("div",{className:"cat-tabs"},
       cats.map(c=>React.createElement("button",{key:c.id,
         className:"cat-tab"+(c.id===cat?" active":""),onClick:()=>setCat(c.id)},c.label))),
-    exGrid(current.exercises),
+    React.createElement("div",{className:"ex-grid"},
+      current.exercises.map(e=>React.createElement("button",{key:e,
+        className:"ex-btn"+(e===value?" active":""),
+        onClick:()=>onChange(e)},e))),
     React.createElement("div",{className:"ex-keyboard"},
-      React.createElement(ExerciseInput,{value,onChange})),
-    value&&React.createElement("button",{className:"ex-close",onClick:()=>setOpen(false)},"閉じる"));
+      React.createElement(ExerciseInput,{value,onChange})));
 }
 
 // ─── セット入力行(±ボタン付き・記録と編集で共用) ───
@@ -565,14 +563,15 @@ function App(){
       .cat-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
       .cat-tab{height:48px;background:#1a1a30;border:1px solid #32324a;border-radius:10px;color:#999;font-size:.85rem;font-weight:700;font-family:inherit;cursor:pointer;padding:0 2px;touch-action:manipulation}
       .cat-tab.active{background:#e8a020;border-color:#e8a020;color:#0d0d14}
-      .ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-      .ex-btn{min-height:52px;background:#1b1b30;border:1px solid #2e2e48;border-radius:10px;color:#ddd;font-size:.88rem;font-family:inherit;text-align:left;padding:8px 12px;cursor:pointer;line-height:1.3;touch-action:manipulation}
-      .ex-btn:active,.ex-btn.active{border-color:#e8a020;color:#e8a020;background:#2a2210}
+      .ex-grid{display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:56px;align-content:start;gap:6px;min-height:180px}
+      .ex-btn{height:56px;background:#1b1b30;border:1px solid #2e2e48;border-radius:10px;color:#ddd;font-size:.88rem;font-family:inherit;text-align:left;padding:4px 12px;cursor:pointer;line-height:1.25;overflow:hidden;touch-action:manipulation}
+      .ex-btn:active{border-color:#e8a020;color:#e8a020;background:#2a2210}
+      .ex-btn.active{border-color:#e8a020;color:#0d0d14;background:#e8a020;font-weight:700}
       .ex-keyboard{margin-top:10px}
-      .ex-close{width:100%;margin-top:8px;height:40px;background:none;border:1px solid #32324a;border-radius:8px;color:#999;font-family:inherit;font-size:.8rem;cursor:pointer}
-      .picked-ex{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:56px;background:#2a2210;border:1px solid #e8a020;border-radius:12px;padding:0 16px;cursor:pointer;font-family:inherit}
-      .picked-ex-name{font-size:1.05rem;font-weight:700;color:#f0c040;text-align:left}
-      .picked-ex-change{font-size:.75rem;color:#e8a020;border:1px solid #e8a02066;border-radius:6px;padding:4px 10px;flex-shrink:0}
+      .ex-selected{display:flex;align-items:center;gap:10px;min-height:40px;margin-bottom:8px;padding:0 4px}
+      .ex-selected-label{font-size:.68rem;color:#888;letter-spacing:.5px;border:1px solid #32324a;border-radius:6px;padding:2px 8px;flex-shrink:0}
+      .ex-selected-name{font-size:1.05rem;font-weight:700;color:#f0c040;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .ex-selected-none{font-size:.9rem;color:#555570}
       .add-set-btn{width:100%;background:transparent;border:1px dashed #252535;border-radius:8px;color:#555;padding:9px;font-size:.82rem;font-family:inherit;cursor:pointer;margin:4px 0 14px;transition:all .2s;letter-spacing:.5px}
       .add-set-btn:hover{border-color:#60d080;color:#60d080}
       .total-bar{display:flex;justify-content:space-between;align-items:center;background:#13132a;border:1px solid #2e2e48;border-radius:10px;padding:12px 16px;margin-bottom:16px}
